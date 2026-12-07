@@ -1,5 +1,8 @@
 # Changelog
 
+## [NEXT_VERSION] - [UNRELEASED]
+* TSK: Dependencies - Weekly action bumps ( Dependabot #2 ): `actions/setup-node` 7.2.0. Workflow pins only.
+
 ## [0.2.11] - 2026-11-25
 * ENH: Release - GitHub calls that fail with a server error, a rate limit or a dropped connection are repeated, up to four times over 37 seconds. `SSH_RELEASE_GITHUB_RETRY_DELAYS` changes the waits.
 * ENH: Release - When the GitHub release cannot be created or confirmed, the error lists what was pushed and the commands that finish the release.
