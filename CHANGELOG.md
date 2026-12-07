@@ -1,6 +1,6 @@
 # Changelog
 
-## [NEXT_VERSION] - [UNRELEASED]
+## [0.2.12] - 2026-12-07
 * TSK: Dependencies - Weekly action bumps ( Dependabot #2 ): `actions/setup-node` 7.2.0. Workflow pins only.
 
 ## [0.2.11] - 2026-11-25
