@@ -87,6 +87,53 @@ yarn release          # runs preflight (quiet), then the interactive release
 yarn release --dry-run
 ```
 
+### Skipping checks on an unchanged tree
+
+A passing `preflight` run started by `ssh-release` (including `--dry-run`)
+records a fingerprint of the working tree in `.git/ssh-release/preflight-passed`.
+The fingerprint covers every tracked and untracked, not ignored file as it sits
+on disk, committed or not, except `CHANGELOG.md`. When the next release finds
+the same fingerprint, it asks before running the checks:
+
+```
+  No code has changed since the pre-release checks passed (2026-12-18 11:24, 214s).
+  Skip the pre-release checks? [y/N]
+```
+
+Any other answer runs the checks. Files that changed while the passing run was
+in progress (a build that rewrites a tracked file, or an edit made during the
+run) are listed above the question. Without a terminal the checks always run.
+Running `yarn preflight` directly records nothing; run `yarn release --dry-run`
+to run the checks ahead of a release.
+
+## Dependency audit
+
+Before the pre-release checks, every release (a dry run included) audits the
+production dependencies: `yarn audit --groups dependencies`, or
+`npm audit --omit=dev` in an npm project. The release stops on any HIGH or
+CRITICAL advisory that has a fixed version, the same rules the release image
+scan applies in CI (`trivy --severity HIGH,CRITICAL --ignore-unfixed`), so an
+advisory is caught before the tag is pushed rather than after.
+
+```
+  Checking production dependencies for advisories... ❌
+
+3 fixable HIGH or CRITICAL advisories in the production dependencies. The release image scan would fail on them.
+
+  HIGH  axios  fixed in >=1.21.0  ( GHSA-6746-99mh-37fc, CVE-2026-139876 )
+        via twilio>axios
+        axios: Prototype-polluted unsubscribe causes an uncaught exception in fetch signal cleanup
+```
+
+- The audit is never skipped with the preflight checks: an advisory published
+  today fails a lockfile that passed yesterday.
+- An advisory listed in `.trivyignore` (by CVE or GHSA id) is skipped, so one
+  file decides what ships anyway, here and in CI.
+- To fix, update the package, or pin the fixed version in `resolutions` (yarn)
+  or `overrides` (npm).
+- `SSH_RELEASE_SKIP_AUDIT=1` skips the audit, for when the registry cannot be
+  reached.
+
 ## Usage
 
 ```bash
