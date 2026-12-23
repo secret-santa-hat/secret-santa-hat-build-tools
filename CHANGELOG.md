@@ -1,5 +1,10 @@
 # Changelog
 
+## [NEXT_VERSION] - [UNRELEASED]
+* FEA: Release - Every release audits the production dependencies before the pre-release checks ( `yarn audit --groups dependencies`, or `npm audit --omit=dev` ) and stops on a HIGH or CRITICAL advisory that has a fixed version, the rules of the release image scan in CI. An advisory in `.trivyignore` is skipped, and `SSH_RELEASE_SKIP_AUDIT=1` skips the audit. The API v17.209.0 image scan failed on three advisories published that day ( axios, domutils ), after the tag was pushed. New `bin/audit-dependencies.js`.
+* ENH: Release - When no code has changed since the pre-release checks last passed, the release offers to skip them ("Skip the pre-release checks? [y/N]", default no). A passing run records a fingerprint of every tracked and untracked file, committed or not, except `CHANGELOG.md`, in `.git/ssh-release/preflight-passed`. The prompt shows when that run finished and any files that changed while it ran. No prompt appears without a terminal.
+* BUG: Release - After the merge into `main`, the release returns to the working branch before the changelog is re-seeded, and tries the checkout up to five times. A return that still fails now ends the release with an error and a nonzero exit code. Before, the run ended with "Release created" and the warning above it was easy to miss. The `v15.108.2` website release on 2026-12-15 ended with the repository on `main`.
+
 ## [0.2.12] - 2026-12-07
 * TSK: Dependencies - Weekly action bumps ( Dependabot #2 ): `actions/setup-node` 7.2.0. Workflow pins only.
 

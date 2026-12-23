@@ -47,11 +47,148 @@ function _release_clear_identical_untracked() {
     done < <( git diff --name-only --diff-filter=A HEAD "$release_ref" )
 }
 
+# Print a content fingerprint of the working tree: the git tree id of every
+# tracked and untracked, not ignored file as it sits on disk, committed or not.
+# Built in a copy of the index so the real index is never touched; the copy
+# keeps the stat cache, so only files that changed are read again.
+# CHANGELOG.md is left out: no check reads it, and entries are often added
+# between a passing run and the release.
+#
+# @since  [NEXT_VERSION]
+function _preflight_fingerprint() {
+    local git_dir tmp_index tree
+
+    git_dir=$( git rev-parse --absolute-git-dir 2>/dev/null ) || return 1
+    tmp_index="$git_dir/ssh-release-fingerprint.index"
+
+    rm -f -- "$tmp_index"
+
+    if [ -f "$git_dir/index" ]; then
+        cp -- "$git_dir/index" "$tmp_index" || return 1
+    fi
+
+    tree=$(
+        export GIT_INDEX_FILE="$tmp_index"
+
+        git add -A -- . >/dev/null 2>&1 \
+            && git rm -r -q --cached --ignore-unmatch -- CHANGELOG.md >/dev/null 2>&1 \
+            && git write-tree 2>/dev/null
+    )
+
+    local status=$?
+
+    rm -f -- "$tmp_index"
+
+    if [ "$status" -ne 0 ] || [ -z "$tree" ]; then
+        return 1
+    fi
+
+    echo "$tree"
+}
+
+# Path of the file that records the last passing preflight run. It lives in
+# the git directory, so it is per clone and never committed.
+#
+# @since  [NEXT_VERSION]
+function _preflight_record_path() {
+    local git_dir
+
+    git_dir=$( git rev-parse --absolute-git-dir 2>/dev/null ) || return 1
+
+    echo "$git_dir/ssh-release/preflight-passed"
+}
+
+# Record a passing preflight run: the fingerprint of the tree after the run,
+# when it finished, how long it took, and the files that changed while it ran
+# (a build that rewrites a tracked file, or an edit made during the run).
+#
+# @since  [NEXT_VERSION]
+function _preflight_record_pass() {
+    local before="$1"
+    local started="$2"
+    local after record changed
+
+    after=$( _preflight_fingerprint ) || return 0
+    record=$( _preflight_record_path ) || return 0
+
+    changed=""
+    if [ -n "$before" ] && [ "$before" != "$after" ]; then
+        changed=$( git diff-tree -r --name-only "$before" "$after" 2>/dev/null | paste -sd ',' - )
+    fi
+
+    mkdir -p -- "$( dirname -- "$record" )" || return 0
+
+    {
+        echo "tree=$after"
+        echo "finished=$( date +%s )"
+        echo "seconds=$(( $( date +%s ) - started ))"
+        echo "changed=$changed"
+    } > "$record"
+}
+
+# When the tree is unchanged since the last passing preflight run, say so and
+# ask whether to skip the checks. Returns 0 only when the answer is yes. Never
+# asks without a terminal to answer on, and the default answer is no.
+#
+# @since  [NEXT_VERSION]
+function _preflight_offer_skip() {
+    local current="$1"
+    local record tree finished seconds changed key value
+
+    if [ -z "$current" ] || [ ! -t 0 ]; then
+        return 1
+    fi
+
+    record=$( _preflight_record_path ) || return 1
+
+    if [ ! -f "$record" ]; then
+        return 1
+    fi
+
+    while IFS='=' read -r key value; do
+        case "$key" in
+            tree) tree="$value" ;;
+            finished) finished="$value" ;;
+            seconds) seconds="$value" ;;
+            changed) changed="$value" ;;
+        esac
+    done < "$record"
+
+    if [ "$tree" != "$current" ]; then
+        return 1
+    fi
+
+    local when
+    when=$( date -d "@$finished" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "an earlier run" )
+
+    echo "  No code has changed since the pre-release checks passed ($when, ${seconds:-?}s)."
+
+    if [ -n "$changed" ]; then
+        echo "  Files that changed while those checks ran: ${changed//,/, }"
+    fi
+
+    local answer
+    read -r -p "  Skip the pre-release checks? [y/N] " answer
+
+    case "$answer" in
+        y|Y|yes|YES|Yes)
+            echo "  Pre-release checks skipped."
+
+            return 0
+            ;;
+    esac
+
+    return 1
+}
+
 # Run the project's `preflight` script (tests/lint/build) with its output
 # captured: a one-line pass on success, the full output on failure. This
 # replaces the yarn/npm `prerelease` lifecycle hook, whose verbose output ran
 # in a separate process before ssh-release and so could not be quieted here.
-# Returns 0 when there is no preflight script or it passes; 1 when it fails.
+# A passing run is recorded with a fingerprint of the tree; when the next
+# release finds the same tree, it offers to skip the checks.
+# Returns 0 when there is no preflight script, it passes, or it is skipped;
+# 1 when it fails.
 function run_preflight() {
     local pm
     pm=$(get_package_manager_for_project)
@@ -61,10 +198,60 @@ function run_preflight() {
         return 0
     fi
 
+    local before started
+    before=$( _preflight_fingerprint || true )
+
+    if _preflight_offer_skip "$before"; then
+        return 0
+    fi
+
+    started=$( date +%s )
+
     printf "  Running pre-release checks..."
 
     local output status
     output=$("$pm" run preflight 2>&1)
+    status=$?
+
+    if [ "$status" -eq 0 ]; then
+        printf " ✅\n"
+
+        _preflight_record_pass "$before" "$started" || true
+
+        return 0
+    fi
+
+    printf " ❌\n\n"
+    echo "$output"
+    echo ""
+    echo "❌ Pre-release checks failed. Aborting release."
+
+    return 1
+}
+
+# Check the production dependencies for fixable HIGH and CRITICAL advisories,
+# the ones the release image scan fails on, before anything is tagged. Runs on
+# every release, a dry run included, and is never skipped with the preflight
+# checks: an advisory published today fails the same lockfile that passed
+# yesterday. SSH_RELEASE_SKIP_AUDIT=1 skips it.
+# Returns 0 when nothing needs fixing or the audit is skipped; 1 otherwise.
+#
+# @since  [NEXT_VERSION]
+function run_dependency_audit() {
+    if [ ! -f "package.json" ]; then
+        return 0
+    fi
+
+    if [ "${SSH_RELEASE_SKIP_AUDIT:-}" = "1" ]; then
+        echo "  Dependency audit skipped (SSH_RELEASE_SKIP_AUDIT=1)."
+
+        return 0
+    fi
+
+    printf "  Checking production dependencies for advisories..."
+
+    local output status
+    output=$( node "$SCRIPT_DIR/audit-dependencies.js" 2>&1 )
     status=$?
 
     if [ "$status" -eq 0 ]; then
@@ -76,7 +263,7 @@ function run_preflight() {
     printf " ❌\n\n"
     echo "$output"
     echo ""
-    echo "❌ Pre-release checks failed. Aborting release."
+    echo "❌ Dependency audit failed. Aborting release."
 
     return 1
 }
@@ -116,6 +303,10 @@ function ssh_create_release() {
 
         _release_abort
     fi
+
+    # --- Dependency audit --------------------------------------------------
+    # Seconds long, so it runs before the preflight checks and fails first.
+    run_dependency_audit || _release_abort
 
     # --- Pre-release checks ------------------------------------------------
     # Run the project's preflight script (tests/lint/build) with output captured
@@ -364,23 +555,40 @@ function ssh_create_release() {
 
     echo "    - Merged release/$CURRENT_VERSION into $DEFAULT_BRANCH."
 
+    # --- Return to the working branch ---------------------------------------
+    # This runs before the re-seed so that nothing the re-seed does can leave
+    # the repository on "$DEFAULT_BRANCH". The checkout is tried again because
+    # an editor's git integration reacts to the merge and push above and can
+    # briefly hold `.git/index.lock`.
+    local return_output=""
+    local returned="false"
+    local attempt
+
+    for attempt in 1 2 3 4 5; do
+        if return_output=$(git checkout "$CURRENT_BRANCH" 2>&1); then
+            returned="true"
+
+            break
+        fi
+
+        sleep 2
+    done
+
     # --- Re-seed for the next cycle ----------------------------------------
-    # The changelog template is left uncommitted and carried back to the working
-    # branch by the checkout below, matching the gcrq end state. The service
-    # worker APP_VERSION is bumped in place at release time (above), so there is
-    # no [NEXT_VERSION] template to reset here.
+    # The changelog template is left uncommitted on the working branch,
+    # matching the gcrq end state. The service worker APP_VERSION is bumped in
+    # place at release time (above), so there is no [NEXT_VERSION] template to
+    # reset here.
     changelog_add_next_version_template --quiet
 
-    # The release itself is complete by this point, so a failure to return is a
-    # warning rather than an abort - but it must still be said, because it is the
-    # difference between ending on the working branch and ending on
-    # "$DEFAULT_BRANCH" holding an uncommitted changelog template.
-    local return_output
-    if ! return_output=$(git checkout "$CURRENT_BRANCH" 2>&1); then
+    if [ "$returned" != "true" ]; then
         echo "" >&2
-        echo "⚠️  Warning: v$CURRENT_VERSION was released, but returning to '$CURRENT_BRANCH' failed." >&2
+        echo "❌ Error: v$CURRENT_VERSION was released, but returning to '$CURRENT_BRANCH' failed after 5 tries." >&2
         printf '   %s\n' "$return_output" >&2
-        echo "   You are on '$DEFAULT_BRANCH' carrying the re-seeded changelog. Run: git checkout $CURRENT_BRANCH" >&2
+        echo "   The repository is still on '$DEFAULT_BRANCH' with the re-seeded changelog. Run:" >&2
+        echo "     git checkout $CURRENT_BRANCH" >&2
+
+        _release_abort
     fi
 
     echo ""
